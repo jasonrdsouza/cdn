@@ -218,6 +218,17 @@ canvas {
 #overlayShareButton {
     background-color: #007bff !important;
 }
+.overlayButtons {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0 12px;
+}
+.overlayContent button.secondary {
+    background-color: #fff;
+    color: #333;
+    box-shadow: inset 0 0 0 2px #ccc;
+}
 
 .resultList {
     list-style: none;

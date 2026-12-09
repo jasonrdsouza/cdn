@@ -3,7 +3,8 @@
 // Every day has a fixed set of puzzles, generated deterministically from the
 // player's local date, so everyone who plays on a given day sees the same set.
 // Puzzles get progressively harder (optimal solution length follows
-// DIFFICULTY_RAMP). The score is the total number of moves over par across
+// DIFFICULTY_RAMP), optionally followed by a final "mystery" puzzle whose par
+// is drawn from MYSTERY_PAR_OPTIONS and hidden until it's solved. The score is the total number of moves over par across
 // the set, golf-style. Undo is free; using "Solve" marks a puzzle as assisted.
 //
 // IMPORTANT: anything that affects puzzle generation (grid size, wall
@@ -21,10 +22,20 @@ const NUM_CELLS = ROWS * COLS;
 const NUM_ORBS = 4;
 const WALL_PROBABILITY = 0.15;
 const DIFFICULTY_RAMP = [3, 4, 5, 6]; // optimal moves for each puzzle of the day
-// From this optimal length up, a puzzle must not be solvable by moving only
-// the goal orb in that many moves (forces using other orbs as blockers).
-const MIN_TARGET_FOR_BLOCKER_RULE = 4;
-const GENERATOR_VERSION = 1;
+// The mystery puzzle is generated after the regular ones, so toggling it
+// doesn't change puzzles 1-4. When enabling it, also restore the help text in
+// maze.html ("Five puzzles a day" plus the mystery bullet).
+const MYSTERY_ENABLED = false;
+const MYSTERY_PAR_OPTIONS = [7, 8, 9]; // par of the final, hidden-par puzzle
+// Most distinct optimal move sequences a puzzle may have. Par alone is a weak
+// difficulty signal: long puzzles often have dozens of interchangeable routes.
+const MAX_SOLUTIONS = 1;
+// Looser for the mystery puzzle, since a cap of 1 at par 9 roughly doubles
+// generation time.
+const MYSTERY_MAX_SOLUTIONS = 2;
+// Every puzzle must be impossible to solve in par by moving only the goal orb,
+// which forces using the other orbs as blockers.
+const GENERATOR_VERSION = 2;
 const MAX_BOARD_ATTEMPTS = 500;
 
 // Puzzle #1 is November 1st, 2026.
@@ -148,24 +159,31 @@ function decodeState(s, out) {
 
 // Breadth-first search over full board states up to maxDepth moves.
 // Returns, for every (orb, cell), the minimal number of moves needed for that
-// orb to stop on that cell (-1 if not reachable within maxDepth), along with
-// enough bookkeeping to reconstruct an optimal path.
+// orb to stop on that cell (-1 if not reachable within maxDepth) and how many
+// distinct optimal move sequences get it there, along with enough bookkeeping
+// to reconstruct one optimal path.
 function exploreBoard(blocked, startPositions, maxDepth) {
     const reachDepth = new Int8Array(NUM_ORBS * NUM_CELLS).fill(-1);
     const reachState = new Float64Array(NUM_ORBS * NUM_CELLS);
+    const solutionCount = new Float64Array(NUM_ORBS * NUM_CELLS);
     const parent = new Map(); // state -> prevState * 16 + move  (move = orb * 4 + dir)
+    const pathCount = new Map(); // state -> number of shortest move sequences reaching it
     const start = encodeState(startPositions);
     parent.set(start, -1);
+    pathCount.set(start, 1);
 
     let frontier = [start];
     const pos = new Array(NUM_ORBS);
     for (let depth = 0; depth <= maxDepth && frontier.length > 0; depth++) {
         const next = [];
+        const nextSet = new Set();
         for (const s of frontier) {
             decodeState(s, pos);
+            const paths = pathCount.get(s);
             for (let i = 0; i < NUM_ORBS; i++) {
                 const k = i * NUM_CELLS + pos[i];
                 if (reachDepth[k] === -1) { reachDepth[k] = depth; reachState[k] = s; }
+                if (reachDepth[k] === depth) solutionCount[k] += paths;
             }
             if (depth === maxDepth) continue;
             for (let i = 0; i < NUM_ORBS; i++) {
@@ -178,14 +196,18 @@ function exploreBoard(blocked, startPositions, maxDepth) {
                     pos[i] = original;
                     if (!parent.has(ns)) {
                         parent.set(ns, s * 16 + i * 4 + dir);
+                        pathCount.set(ns, paths);
+                        nextSet.add(ns);
                         next.push(ns);
+                    } else if (nextSet.has(ns)) {
+                        pathCount.set(ns, pathCount.get(ns) + paths);
                     }
                 }
             }
         }
         frontier = next;
     }
-    return { reachDepth, reachState, parent };
+    return { reachDepth, reachState, solutionCount, parent };
 }
 
 function reconstructPath(parent, endState) {
@@ -222,7 +244,13 @@ function singleOrbDistance(blocked, startPositions, orbIndex, goalCell) {
     return Infinity;
 }
 
-function generatePuzzle(rng, targetMoves) {
+// Generates a puzzle whose optimal solution is exactly `targetMoves` long and
+// has at most `maxSolutions` distinct optimal move sequences (fewer routes to
+// par makes a puzzle harder to find). Among a board's eligible goals, the ones
+// with the fewest solutions are preferred. If no board within
+// MAX_BOARD_ATTEMPTS meets the cap, the tightest puzzle seen is used.
+function generatePuzzle(rng, targetMoves, maxSolutions = Infinity) {
+    let best = null;
     for (let attempt = 0; attempt < MAX_BOARD_ATTEMPTS; attempt++) {
         const walls = generateWalls(rng);
         const blocked = buildBlockedTable(walls);
@@ -232,35 +260,47 @@ function generatePuzzle(rng, targetMoves) {
             if (!positions.includes(c)) positions.push(c);
         }
 
-        const { reachDepth, reachState, parent } = exploreBoard(blocked, positions, targetMoves);
-        const candidates = [];
+        const { reachDepth, reachState, solutionCount, parent } = exploreBoard(blocked, positions, targetMoves);
+        let candidates = [];
+        let fewest = Infinity;
         for (let i = 0; i < NUM_ORBS; i++) {
             for (let c = 0; c < NUM_CELLS; c++) {
-                if (reachDepth[i * NUM_CELLS + c] !== targetMoves) continue;
+                const k = i * NUM_CELLS + c;
+                if (reachDepth[k] !== targetMoves) continue;
                 if (positions.includes(c)) continue;
-                if (targetMoves >= MIN_TARGET_FOR_BLOCKER_RULE &&
-                    singleOrbDistance(blocked, positions, i, c) <= targetMoves) continue;
+                if (solutionCount[k] > fewest) continue;
+                if (singleOrbDistance(blocked, positions, i, c) <= targetMoves) continue;
+                if (solutionCount[k] < fewest) { fewest = solutionCount[k]; candidates = []; }
                 candidates.push({ orbIndex: i, cell: c });
             }
         }
         if (candidates.length === 0) continue;
+        if (best && fewest >= best.solutions) continue;
 
         const pick = candidates[Math.floor(rng() * candidates.length)];
-        const solution = reconstructPath(parent, reachState[pick.orbIndex * NUM_CELLS + pick.cell]);
-        return {
+        best = {
             walls,
             orbs: positions.map(c => ({ cellX: c % COLS, cellY: Math.floor(c / COLS) })),
             goal: { orbIndex: pick.orbIndex, cellX: pick.cell % COLS, cellY: Math.floor(pick.cell / COLS) },
             par: targetMoves,
-            solution,
+            solutions: fewest,
+            solution: reconstructPath(parent, reachState[pick.orbIndex * NUM_CELLS + pick.cell]),
         };
+        if (fewest <= maxSolutions) return best;
     }
+    if (best) return best;
     throw new Error("Could not generate a puzzle with " + targetMoves + " moves");
 }
 
 function generateDailySet(dateKey) {
     const rng = mulberry32(hashString(`momentum-maze-v${GENERATOR_VERSION}-${dateKey}`));
-    return DIFFICULTY_RAMP.map(target => generatePuzzle(rng, target));
+    const puzzles = DIFFICULTY_RAMP.map(target => generatePuzzle(rng, target, MAX_SOLUTIONS));
+    if (!MYSTERY_ENABLED) return puzzles;
+    const mysteryPar = MYSTERY_PAR_OPTIONS[Math.floor(rng() * MYSTERY_PAR_OPTIONS.length)];
+    const mystery = generatePuzzle(rng, mysteryPar, MYSTERY_MAX_SOLUTIONS);
+    mystery.mystery = true;
+    puzzles.push(mystery);
+    return puzzles;
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +328,9 @@ function buildShareText(puzzleNumber, results, url) {
     let header = `Momentum Maze #${puzzleNumber}`;
     if (solvedCount < total) header += ` ${solvedCount}/${total}`;
     header += ` ${formatOverPar(overPar)}`;
-    const lines = [header, results.map(resultEmoji).join("")];
+    // The mystery puzzle's square is set apart from the regular ones.
+    const squares = results.map(r => (r.mystery ? " " : "") + resultEmoji(r)).join("");
+    const lines = [header, squares];
     if (url) lines.push(url);
     return lines.join("\n");
 }
@@ -297,7 +339,8 @@ if (typeof module !== "undefined" && module.exports) {
     module.exports = {
         generateDailySet, generatePuzzle, exploreBoard, buildBlockedTable, slideCell,
         singleOrbDistance, mulberry32, hashString, puzzleNumberForDateKey, localDateKey,
-        buildShareText, summarizeResults, DIRS, DIFFICULTY_RAMP, NUM_CELLS, COLS,
+        buildShareText, summarizeResults, DIRS, DIFFICULTY_RAMP, MYSTERY_PAR_OPTIONS,
+        NUM_CELLS, COLS,
     };
 }
 
@@ -310,7 +353,7 @@ let ORB_RADIUS;
 const MAX_CANVAS_WIDTH_CONFIG = 640;
 
 let todayKey, puzzleNumber, dailyPuzzles;
-let progress; // { date, results: [{moves, par, assisted}], history: [{o, d}], assisted }
+let progress; // { v, date, results: [{moves, par, assisted, mystery}], history: [{o, d}], assisted }
 let currentPuzzleIndex = 0;
 
 let verticalWalls, horizontalWalls;
@@ -326,6 +369,18 @@ let assistedThisPuzzle = false;
 let solutionMovesQueue = [];
 let inputLocked = false;
 let pendingCompletion = false;
+
+// Solution playback is paced so players can follow (and learn from) it: each
+// move is cued with an arrow before the orb slides, slower than normal play.
+const MS_PER_CELL = 60;
+const SOLVE_MS_PER_CELL = 140;
+const SOLVE_START_DELAY_MS = 600; // beat after the board resets
+const SOLVE_CUE_MS = 900;         // arrow shown before each move
+const SOLVE_END_DELAY_MS = 1000;  // final board held before the result screen
+let solveCue = null;              // { orbIndex, dir, endX, endY, startTime }
+let solveNextAt = 0;              // earliest time the next cue may start
+let solveEndAt = 0;               // when the final board has been held long enough
+let replayingSolution = false;    // "Watch again" after the puzzle is already scored
 
 let canvas, ctx;
 let lastTouchX = 0;
@@ -391,6 +446,7 @@ function onLoad() {
         loadPuzzle(progress.results.length, progress.history || []);
         // Using Solve sticks to the puzzle, even across a refresh.
         assistedThisPuzzle = progress.assisted;
+        updateDisplays();
         if (!hasSeenHelp()) showHelp();
     }
     requestAnimationFrame(gameLoop);
@@ -403,8 +459,12 @@ function loadProgress(dateKey) {
         const raw = window.localStorage.getItem(STORAGE_KEY);
         if (raw) {
             const saved = JSON.parse(raw);
-            if (saved && saved.date === dateKey && Array.isArray(saved.results)) {
+            // Progress saved by a different generator version refers to different
+            // puzzles (e.g. a deploy mid-day), so it can't be resumed.
+            const version = saved && saved.v !== undefined ? saved.v : 1;
+            if (saved && saved.date === dateKey && version === GENERATOR_VERSION && Array.isArray(saved.results)) {
                 return {
+                    v: GENERATOR_VERSION,
                     date: dateKey,
                     results: saved.results,
                     history: Array.isArray(saved.history) ? saved.history : [],
@@ -415,7 +475,7 @@ function loadProgress(dateKey) {
     } catch (e) {
         console.warn("Could not load saved progress:", e);
     }
-    return { date: dateKey, results: [], history: [], assisted: false };
+    return { v: GENERATOR_VERSION, date: dateKey, results: [], history: [], assisted: false };
 }
 
 function saveProgress() {
@@ -469,6 +529,9 @@ function loadPuzzle(index, savedHistory) {
     selectedOrbIndex = -1;
     solvingInProgress = false;
     solutionMovesQueue = [];
+    solveCue = null;
+    solveEndAt = 0;
+    replayingSolution = false;
     assistedThisPuzzle = false;
     inputLocked = false;
     pendingCompletion = false;
@@ -498,6 +561,7 @@ function completePuzzle() {
     const result = assistedThisPuzzle
         ? { moves: puzzle.par, par: puzzle.par, assisted: true }
         : { moves: moveHistory.length, par: puzzle.par, assisted: false };
+    if (puzzle.mystery) result.mystery = true;
     progress.results.push(result);
     moveHistory = [];
     assistedThisPuzzle = false; // the next puzzle starts unassisted
@@ -538,12 +602,18 @@ function showPuzzleComplete(result) {
         detail = `<p class="overlayBig">${formatOverPar(over)}</p>` +
             `<p>${result.moves} move${result.moves === 1 ? "" : "s"} · par ${result.par}</p>`;
     }
+    if (result.mystery) detail += `<p class="muted">The mystery par was ${result.par}.</p>`;
     showOverlay(
-        `<h2>Puzzle ${currentPuzzleIndex + 1} of ${dailyPuzzles.length}</h2>` +
+        `<h2>${puzzleLabel(currentPuzzleIndex)}</h2>` +
         detail +
-        `<button id="overlayNextButton">${isLast ? "See results" : "Next puzzle"}</button>`
+        `<div class="overlayButtons">` +
+        (result.assisted ? `<button id="overlayReplayButton" class="secondary">Watch again</button>` : "") +
+        `<button id="overlayNextButton">${isLast ? "See results" : "Next puzzle"}</button>` +
+        `</div>`
     );
     document.getElementById("overlayNextButton").addEventListener("click", advanceToNextPuzzle);
+    const replayButton = document.getElementById("overlayReplayButton");
+    if (replayButton) replayButton.addEventListener("click", watchSolutionAgain);
 }
 
 function showResults() {
@@ -551,7 +621,8 @@ function showResults() {
     const { overPar, solvedCount, total } = summarizeResults(results);
     const rows = results.map((r, i) => {
         const value = r.assisted ? "helped" : `${formatOverPar(r.moves - r.par)} <span class="muted">(${r.moves}/${r.par})</span>`;
-        return `<li><span>${resultEmoji(r)} Puzzle ${i + 1}</span><span>${value}</span></li>`;
+        const label = r.mystery ? "Mystery" : `Puzzle ${i + 1}`;
+        return `<li><span>${resultEmoji(r)} ${label}</span><span>${value}</span></li>`;
     }).join("");
     showOverlay(
         `<h2>Momentum Maze #${puzzleNumber}</h2>` +
@@ -622,10 +693,22 @@ function resizeCanvas() {
     if (orbs.length > 0) drawGame();
 }
 
+function puzzleLabel(index) {
+    const label = `Puzzle ${index + 1} of ${dailyPuzzles.length}`;
+    return dailyPuzzles[index].mystery ? `${label} · Mystery` : label;
+}
+
 function updateDisplays() {
-    puzzleDisplayElem.textContent = `Puzzle ${Math.min(currentPuzzleIndex + 1, dailyPuzzles.length)} of ${dailyPuzzles.length}`;
-    const par = dailyPuzzles[currentPuzzleIndex].par;
-    moveDisplayElem.textContent = `Moves: ${moveHistory.length} · Par: ${par}`;
+    puzzleDisplayElem.textContent = puzzleLabel(Math.min(currentPuzzleIndex, dailyPuzzles.length - 1));
+    const puzzle = dailyPuzzles[currentPuzzleIndex];
+    // A mystery puzzle's par stays hidden until it's solved (or Solve reveals it).
+    const par = puzzle.mystery && !assistedThisPuzzle ? "?" : puzzle.par;
+    if (solvingInProgress) {
+        const step = Math.max(1, Math.min(puzzle.par, moveHistory.length + (solveCue ? 1 : 0)));
+        moveDisplayElem.textContent = `Solution: move ${step} of ${puzzle.par}`;
+    } else {
+        moveDisplayElem.textContent = `Moves: ${moveHistory.length} · Par: ${par}`;
+    }
     const busy = inputLocked || solvingInProgress;
     undoButtonElem.disabled = busy || moveHistory.length === 0;
     solveButtonElem.disabled = busy;
@@ -635,23 +718,74 @@ function updateDisplays() {
 
 function gameLoop(timestamp) {
     updateAnimation(timestamp);
-    drawGame();
-    if (solvingInProgress && !isAnyOrbMoving && !pendingCompletion) {
-        if (solutionMovesQueue.length > 0) {
-            const move = solutionMovesQueue.shift();
-            moveOrb(move.orbIndex, move.dir);
-        } else {
+    if (solvingInProgress && !isAnyOrbMoving && !pendingCompletion) stepSolution(timestamp);
+    if (pendingCompletion && !isAnyOrbMoving) {
+        // After a shown solution, hold the solved board before the result screen.
+        if (!solvingInProgress || holdFinalBoard(timestamp)) {
+            pendingCompletion = false;
             solvingInProgress = false;
-            updateDisplays();
+            solutionMovesQueue = [];
+            completePuzzle();
         }
     }
-    if (pendingCompletion && !isAnyOrbMoving) {
-        pendingCompletion = false;
-        solvingInProgress = false;
-        solutionMovesQueue = [];
-        completePuzzle();
-    }
+    drawGame();
     requestAnimationFrame(gameLoop);
+}
+
+// Returns true once the final board has been shown for SOLVE_END_DELAY_MS.
+function holdFinalBoard(now) {
+    if (!solveEndAt) solveEndAt = now + SOLVE_END_DELAY_MS;
+    if (now < solveEndAt) return false;
+    solveEndAt = 0;
+    return true;
+}
+
+// Advances solution playback: cue the next move, then play it once the cue has
+// been visible long enough.
+function stepSolution(now) {
+    if (solveCue) {
+        if (now - solveCue.startTime < SOLVE_CUE_MS) return;
+        const { orbIndex, dir } = solveCue;
+        solveCue = null;
+        moveOrb(orbIndex, dir);
+        return;
+    }
+    if (now < solveNextAt) return;
+    if (solutionMovesQueue.length > 0) {
+        const move = solutionMovesQueue.shift();
+        const dest = findMoveDestination(move.orbIndex, move.dir);
+        solveCue = { orbIndex: move.orbIndex, dir: move.dir, endX: dest.endX, endY: dest.endY, startTime: now };
+        updateDisplays();
+    } else if (replayingSolution) {
+        if (holdFinalBoard(now)) finishReplay();
+    } else {
+        solvingInProgress = false;
+        updateDisplays();
+    }
+}
+
+function watchSolutionAgain() {
+    hideOverlay();
+    resetOrbsToStart();
+    clearSelection();
+    goalActive = true; // show the target while replaying
+    moveHistory = [];
+    solutionMovesQueue = dailyPuzzles[currentPuzzleIndex].solution.slice();
+    solveCue = null;
+    solveEndAt = 0;
+    solveNextAt = performance.now() + SOLVE_START_DELAY_MS;
+    replayingSolution = true;
+    solvingInProgress = true;
+    updateDisplays();
+}
+
+function finishReplay() {
+    replayingSolution = false;
+    solvingInProgress = false;
+    goalActive = false;
+    moveHistory = [];
+    updateDisplays();
+    showPuzzleComplete(progress.results[progress.results.length - 1]);
 }
 
 function updateAnimation(now) {
@@ -670,7 +804,7 @@ function updateAnimation(now) {
 }
 
 function checkGoal(orb) {
-    if (goalActive && orb.cellX === goal.cellX && orb.cellY === goal.cellY && orb.color === goal.color) {
+    if (goalActive && !replayingSolution && orb.cellX === goal.cellX && orb.cellY === goal.cellY && orb.color === goal.color) {
         pendingCompletion = true;
     }
 }
@@ -684,6 +818,59 @@ function drawGame() {
     drawWalls();
     if (goalActive) drawGoal();
     drawOrbs();
+    drawSolveCue();
+}
+
+// Highlights the orb about to move and draws an arrow to where it will stop.
+function drawSolveCue() {
+    if (!solveCue) return;
+    const orb = orbs[solveCue.orbIndex];
+    const sx = (orb.cellX + 0.5) * CELL_SIZE, sy = (orb.cellY + 0.5) * CELL_SIZE;
+    const ex = (solveCue.endX + 0.5) * CELL_SIZE, ey = (solveCue.endY + 0.5) * CELL_SIZE;
+    const len = Math.hypot(ex - sx, ey - sy);
+    if (len === 0) return;
+    const ux = (ex - sx) / len, uy = (ey - sy) / len;
+    // The arrow grows from the orb towards its destination over the first part of the cue.
+    const grow = Math.min(1, (performance.now() - solveCue.startTime) / (SOLVE_CUE_MS * 0.5));
+    const startOffset = ORB_RADIUS * 1.35;
+    const tipX = sx + ux * (startOffset + (len - startOffset) * grow);
+    const tipY = sy + uy * (startOffset + (len - startOffset) * grow);
+    const head = CELL_SIZE * 0.22;
+    const lineWidth = Math.max(3, CELL_SIZE * 0.08);
+
+    ctx.save();
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+
+    // Ring around the orb that's about to move.
+    ctx.strokeStyle = "#000"; ctx.lineWidth = Math.max(2, ORB_RADIUS * 0.12);
+    ctx.beginPath(); ctx.arc(sx, sy, ORB_RADIUS * 1.25, 0, 2 * Math.PI); ctx.stroke();
+
+    // Ghost of the orb at its destination, once the arrow has arrived.
+    if (grow >= 1) {
+        ctx.globalAlpha = 0.35; ctx.fillStyle = orb.color;
+        ctx.beginPath(); ctx.arc(ex, ey, ORB_RADIUS, 0, 2 * Math.PI); ctx.fill();
+        ctx.globalAlpha = 1;
+    }
+
+    // Arrow: dark outline under the orb's color so light colors stay visible.
+    const shaftEndX = tipX - ux * head * 0.8, shaftEndY = tipY - uy * head * 0.8;
+    const arrowHead = () => {
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(tipX - ux * head - uy * head * 0.6, tipY - uy * head + ux * head * 0.6);
+        ctx.lineTo(tipX - ux * head + uy * head * 0.6, tipY - uy * head - ux * head * 0.6);
+        ctx.closePath();
+    };
+    const shaft = () => {
+        ctx.beginPath();
+        ctx.moveTo(sx + ux * startOffset, sy + uy * startOffset);
+        ctx.lineTo(shaftEndX, shaftEndY);
+    };
+    ctx.strokeStyle = "#000"; ctx.lineWidth = lineWidth + 3;
+    shaft(); ctx.stroke(); arrowHead(); ctx.stroke();
+    ctx.strokeStyle = orb.color; ctx.fillStyle = orb.color; ctx.lineWidth = lineWidth;
+    shaft(); ctx.stroke(); arrowHead(); ctx.fill();
+    ctx.restore();
 }
 
 function drawGridLines() {
@@ -808,7 +995,8 @@ function moveOrb(idx, dir) {
     const result = findMoveDestination(idx, dir);
     if (result.cellsToMove === 0) return;
     moveHistory.push({ orbIndex: idx, dir, fromX: orb.cellX, fromY: orb.cellY });
-    startOrbAnimation(orb, result.endX, result.endY, result.cellsToMove);
+    startOrbAnimation(orb, result.endX, result.endY, result.cellsToMove,
+        solvingInProgress ? SOLVE_MS_PER_CELL : MS_PER_CELL);
     clearSelection();
     if (!solvingInProgress) saveProgress();
     updateDisplays();
@@ -849,9 +1037,9 @@ function isCellOccupied(x, y, excludeIndex) {
     return false;
 }
 
-function startOrbAnimation(orb, ex, ey, steps) {
+function startOrbAnimation(orb, ex, ey, steps, msPerCell = MS_PER_CELL) {
     if (steps === 0) return;
-    orb.anim = { startTime: performance.now(), duration: steps * 60 };
+    orb.anim = { startTime: performance.now(), duration: steps * msPerCell };
     orb.animStartCellX = orb.cellX; orb.animStartCellY = orb.cellY;
     orb.animEndCellX = ex; orb.animEndCellY = ey; orb.animFraction = 0;
     isAnyOrbMoving = true;
@@ -868,6 +1056,9 @@ function onSolveClick() {
     resetOrbsToStart();
     clearSelection();
     solutionMovesQueue = dailyPuzzles[currentPuzzleIndex].solution.slice();
+    solveCue = null;
+    solveEndAt = 0;
+    solveNextAt = performance.now() + SOLVE_START_DELAY_MS;
     solvingInProgress = true;
     saveProgress();
     updateDisplays();
