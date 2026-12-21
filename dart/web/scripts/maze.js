@@ -3,9 +3,10 @@
 // Every day has a fixed set of puzzles, generated deterministically from the
 // player's local date, so everyone who plays on a given day sees the same set.
 // Puzzles get progressively harder (optimal solution length follows
-// DIFFICULTY_RAMP), optionally followed by a final "mystery" puzzle whose par
-// is drawn from MYSTERY_PAR_OPTIONS and hidden until it's solved. The score is the total number of moves over par across
-// the set, golf-style. Undo is free; using "Solve" marks a puzzle as assisted.
+// DIFFICULTY_RAMP), followed by a final "mystery" puzzle whose par is drawn
+// from MYSTERY_PAR_OPTIONS and hidden until it's solved. The score is the
+// total number of moves over par across the set, golf-style. Undo is free;
+// using "Solve" marks a puzzle as assisted.
 //
 // IMPORTANT: anything that affects puzzle generation (grid size, wall
 // probability, the ramp, the RNG, candidate ordering, ...) changes every
@@ -22,10 +23,6 @@ const NUM_CELLS = ROWS * COLS;
 const NUM_ORBS = 4;
 const WALL_PROBABILITY = 0.15;
 const DIFFICULTY_RAMP = [3, 4, 5, 6]; // optimal moves for each puzzle of the day
-// The mystery puzzle is generated after the regular ones, so toggling it
-// doesn't change puzzles 1-4. When enabling it, also restore the help text in
-// maze.html ("Five puzzles a day" plus the mystery bullet).
-const MYSTERY_ENABLED = false;
 const MYSTERY_PAR_OPTIONS = [7, 8, 9]; // par of the final, hidden-par puzzle
 // Most distinct optimal move sequences a puzzle may have. Par alone is a weak
 // difficulty signal: long puzzles often have dozens of interchangeable routes.
@@ -295,7 +292,6 @@ function generatePuzzle(rng, targetMoves, maxSolutions = Infinity) {
 function generateDailySet(dateKey) {
     const rng = mulberry32(hashString(`momentum-maze-v${GENERATOR_VERSION}-${dateKey}`));
     const puzzles = DIFFICULTY_RAMP.map(target => generatePuzzle(rng, target, MAX_SOLUTIONS));
-    if (!MYSTERY_ENABLED) return puzzles;
     const mysteryPar = MYSTERY_PAR_OPTIONS[Math.floor(rng() * MYSTERY_PAR_OPTIONS.length)];
     const mystery = generatePuzzle(rng, mysteryPar, MYSTERY_MAX_SOLUTIONS);
     mystery.mystery = true;
@@ -592,8 +588,12 @@ function hideOverlay() {
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
 }
 
-function showPuzzleComplete(result) {
+// After a puzzle is finished. If the player used Solve or finished over par,
+// they can watch the optimal solution (`watched` is true once they have).
+function showPuzzleComplete(result, watched = false) {
     const isLast = progress.results.length >= dailyPuzzles.length;
+    const overPar = !result.assisted && result.moves > result.par;
+    const nextLabel = isLast ? "See results" : "Next puzzle";
     let detail;
     if (result.assisted) {
         detail = `<p class="overlayBig">💡</p><p>Solved with help — this puzzle won't count toward your score.</p>`;
@@ -603,13 +603,21 @@ function showPuzzleComplete(result) {
             `<p>${result.moves} move${result.moves === 1 ? "" : "s"} · par ${result.par}</p>`;
     }
     if (result.mystery) detail += `<p class="muted">The mystery par was ${result.par}.</p>`;
+    let buttons;
+    if (overPar && !watched) {
+        detail += `<p class="muted">See how to do it in ${result.par}.</p>`;
+        buttons = `<button id="overlayNextButton" class="secondary">Skip</button>` +
+            `<button id="overlayReplayButton">Show solution</button>`;
+    } else if (overPar || result.assisted) {
+        buttons = `<button id="overlayReplayButton" class="secondary">Watch again</button>` +
+            `<button id="overlayNextButton">${nextLabel}</button>`;
+    } else {
+        buttons = `<button id="overlayNextButton">${nextLabel}</button>`;
+    }
     showOverlay(
         `<h2>${puzzleLabel(currentPuzzleIndex)}</h2>` +
         detail +
-        `<div class="overlayButtons">` +
-        (result.assisted ? `<button id="overlayReplayButton" class="secondary">Watch again</button>` : "") +
-        `<button id="overlayNextButton">${isLast ? "See results" : "Next puzzle"}</button>` +
-        `</div>`
+        `<div class="overlayButtons">${buttons}</div>`
     );
     document.getElementById("overlayNextButton").addEventListener("click", advanceToNextPuzzle);
     const replayButton = document.getElementById("overlayReplayButton");
@@ -785,7 +793,7 @@ function finishReplay() {
     goalActive = false;
     moveHistory = [];
     updateDisplays();
-    showPuzzleComplete(progress.results[progress.results.length - 1]);
+    showPuzzleComplete(progress.results[progress.results.length - 1], true);
 }
 
 function updateAnimation(now) {
