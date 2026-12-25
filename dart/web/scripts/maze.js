@@ -42,7 +42,7 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const STORAGE_KEY = "momentumMaze.daily.v1";
 const HELP_SEEN_KEY = "momentumMaze.helpSeen";
 
-const COLORS = [
+const DEFAULT_ORB_COLORS = [
     "#D32F2F", // red
     "#1976D2", // blue
     "#FBC02D", // yellow
@@ -312,16 +312,17 @@ function summarizeResults(results) {
 }
 
 function resultEmoji(r) {
-    if (r.assisted) return "💡";
+    if (r.assisted) return "🏳️";
     const over = r.moves - r.par;
     if (over === 0) return "🟩";
     if (over <= 2) return "🟨";
     return "🟥";
 }
 
-function buildShareText(puzzleNumber, results, url) {
+function buildShareText(puzzleNumber, results, url, holidayEmoji = "") {
     const { overPar, solvedCount, total } = summarizeResults(results);
     let header = `Momentum Maze #${puzzleNumber}`;
+    if (holidayEmoji) header += ` ${holidayEmoji}`;
     if (solvedCount < total) header += ` ${solvedCount}/${total}`;
     header += ` ${formatOverPar(overPar)}`;
     // The mystery puzzle's square is set apart from the regular ones.
@@ -353,8 +354,10 @@ let progress; // { v, date, results: [{moves, par, assisted, mystery}], history:
 let currentPuzzleIndex = 0;
 
 let verticalWalls, horizontalWalls;
+let activeTheme = null; // today's holiday theme, if any (see maze-themes.js)
+let orbColors = DEFAULT_ORB_COLORS;
 let orbs = [];
-let goal = { cellX: 0, cellY: 0, color: COLORS[0] };
+let goal = { cellX: 0, cellY: 0, color: DEFAULT_ORB_COLORS[0] };
 let goalActive = false;
 
 let moveHistory = []; // [{ orbIndex, dir, fromX, fromY }]
@@ -389,7 +392,20 @@ let overlayElem, overlayContentElem, helpOverlayElem;
 let countdownTimer = null;
 
 if (typeof window !== "undefined") {
+    // Pick the theme right away rather than on load, so the page doesn't flash
+    // its everyday colors while fonts are still loading.
+    todayKey = localDateKey(new Date());
+    initTheme();
     window.onload = onLoad;
+}
+
+function initTheme() {
+    if (typeof HOLIDAY_THEMES === "undefined") return; // themes script didn't load
+    const preview = new URLSearchParams(window.location.search).get("theme");
+    activeTheme = themeByName(preview) || themeForDateKey(todayKey);
+    if (!activeTheme) return;
+    orbColors = activeTheme.orbs;
+    applyThemeToPage(activeTheme);
 }
 
 function onLoad() {
@@ -427,7 +443,6 @@ function onLoad() {
         history.replaceState(null, null, window.location.pathname + window.location.search);
     }
 
-    todayKey = localDateKey(new Date());
     puzzleNumber = puzzleNumberForDateKey(todayKey);
     dailyPuzzles = generateDailySet(todayKey);
     progress = loadProgress(todayKey);
@@ -519,7 +534,7 @@ function loadPuzzle(index, savedHistory) {
     verticalWalls = puzzle.walls.verticalWalls;
     horizontalWalls = puzzle.walls.horizontalWalls;
     resetOrbsToStart();
-    goal = { cellX: puzzle.goal.cellX, cellY: puzzle.goal.cellY, color: COLORS[puzzle.goal.orbIndex] };
+    goal = { cellX: puzzle.goal.cellX, cellY: puzzle.goal.cellY, color: orbColors[puzzle.goal.orbIndex] };
     goalActive = true;
     moveHistory = [];
     selectedOrbIndex = -1;
@@ -547,7 +562,7 @@ function loadPuzzle(index, savedHistory) {
 
 function resetOrbsToStart() {
     const puzzle = dailyPuzzles[currentPuzzleIndex];
-    orbs = puzzle.orbs.map((o, i) => ({ cellX: o.cellX, cellY: o.cellY, color: COLORS[i], selected: false, anim: null }));
+    orbs = puzzle.orbs.map((o, i) => ({ cellX: o.cellX, cellY: o.cellY, color: orbColors[i], selected: false, anim: null }));
 }
 
 function completePuzzle() {
@@ -596,7 +611,7 @@ function showPuzzleComplete(result, watched = false) {
     const nextLabel = isLast ? "See results" : "Next puzzle";
     let detail;
     if (result.assisted) {
-        detail = `<p class="overlayBig">💡</p><p>Solved with help — this puzzle won't count toward your score.</p>`;
+        detail = `<p class="overlayBig">🏳️</p><p>Solved with help — this puzzle won't count toward your score.</p>`;
     } else {
         const over = result.moves - result.par;
         detail = `<p class="overlayBig">${formatOverPar(over)}</p>` +
@@ -660,7 +675,7 @@ function updateCountdown() {
 
 function onShareClick() {
     const url = window.location.origin + window.location.pathname;
-    const text = buildShareText(puzzleNumber, progress.results, url);
+    const text = buildShareText(puzzleNumber, progress.results, url, activeTheme ? activeTheme.emoji : "");
     const button = document.getElementById("overlayShareButton");
     const flash = (label) => {
         if (!button) return;
@@ -698,6 +713,7 @@ function resizeCanvas() {
     canvas.height = size;
     CELL_SIZE = canvas.width / COLS;
     ORB_RADIUS = CELL_SIZE * 0.3;
+    if (activeTheme) layoutGarland(activeTheme, canvas.offsetTop);
     if (orbs.length > 0) drawGame();
 }
 
@@ -840,7 +856,9 @@ function drawSolveCue() {
     const ux = (ex - sx) / len, uy = (ey - sy) / len;
     // The arrow grows from the orb towards its destination over the first part of the cue.
     const grow = Math.min(1, (performance.now() - solveCue.startTime) / (SOLVE_CUE_MS * 0.5));
-    const startOffset = ORB_RADIUS * 1.35;
+    // Holiday shapes reach a little past the normal orb radius.
+    const ringRadius = ORB_RADIUS * (activeTheme ? 1.5 : 1.25);
+    const startOffset = ringRadius + ORB_RADIUS * 0.1;
     const tipX = sx + ux * (startOffset + (len - startOffset) * grow);
     const tipY = sy + uy * (startOffset + (len - startOffset) * grow);
     const head = CELL_SIZE * 0.22;
@@ -851,12 +869,16 @@ function drawSolveCue() {
 
     // Ring around the orb that's about to move.
     ctx.strokeStyle = "#000"; ctx.lineWidth = Math.max(2, ORB_RADIUS * 0.12);
-    ctx.beginPath(); ctx.arc(sx, sy, ORB_RADIUS * 1.25, 0, 2 * Math.PI); ctx.stroke();
+    ctx.beginPath(); ctx.arc(sx, sy, ringRadius, 0, 2 * Math.PI); ctx.stroke();
 
     // Ghost of the orb at its destination, once the arrow has arrived.
     if (grow >= 1) {
         ctx.globalAlpha = 0.35; ctx.fillStyle = orb.color;
-        ctx.beginPath(); ctx.arc(ex, ey, ORB_RADIUS, 0, 2 * Math.PI); ctx.fill();
+        if (activeTheme) {
+            drawOrbShape(ctx, activeTheme.shape, orb.color, ex, ey, ORB_RADIUS, false);
+        } else {
+            ctx.beginPath(); ctx.arc(ex, ey, ORB_RADIUS, 0, 2 * Math.PI); ctx.fill();
+        }
         ctx.globalAlpha = 1;
     }
 
@@ -909,6 +931,10 @@ function drawOrb(orb) {
         const f = orb.animFraction, sx = orb.animStartCellX, sy = orb.animStartCellY, ex = orb.animEndCellX, ey = orb.animEndCellY;
         cx = (sx + (ex - sx) * f + 0.5) * CELL_SIZE; cy = (sy + (ey - sy) * f + 0.5) * CELL_SIZE;
     } else { cx = (orb.cellX + 0.5) * CELL_SIZE; cy = (orb.cellY + 0.5) * CELL_SIZE; }
+    if (activeTheme) {
+        drawOrbShape(ctx, activeTheme.shape, orb.color, cx, cy, ORB_RADIUS, orb.selected);
+        return;
+    }
     ctx.save();
     ctx.lineWidth = orb.selected ? Math.max(3, ORB_RADIUS * 0.2) : Math.max(2, ORB_RADIUS * 0.1);
     ctx.strokeStyle = "#000"; ctx.fillStyle = orb.color;

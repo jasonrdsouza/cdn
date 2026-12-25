@@ -1,10 +1,16 @@
+/* Holiday themes (scripts/maze-themes.js) override these. */
+:root {
+    --page-background: #f0f0f0;
+    --title-color: #333;
+}
+
 html, body {
     width: 100%;
     height: 100%;
     margin: 0;
     padding: 0;
     overflow-x: hidden; /* Prevent horizontal scroll */
-    background-color: #f0f0f0;
+    background-color: var(--page-background);
     box-sizing: border-box;
 }
 
@@ -23,9 +29,13 @@ body {
     align-items: center;
     justify-content: center;
     gap: 12px;
+    position: relative; /* Anchor for holiday decorations */
+    width: 100%;
 }
 
 h1 {
+    position: relative;
+    color: var(--title-color);
     font-size: clamp(2.2rem, 11vw, 3.5rem);
     text-align: center;
     margin: 1rem 0;
@@ -36,10 +46,11 @@ h1 {
     width: 2.2rem;
     height: 2.2rem;
     padding: 0;
-    border: 2px solid #333;
+    position: relative; /* Above holiday decorations */
+    border: 2px solid var(--title-color);
     border-radius: 50%;
-    background-color: transparent;
-    color: #333;
+    background-color: var(--page-background);
+    color: var(--title-color);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -50,8 +61,47 @@ h1 {
     height: 80%;
 }
 #helpButton:hover {
-    background-color: #333;
-    color: #fff;
+    background-color: var(--title-color);
+    color: var(--page-background);
+}
+
+/* Holiday decorations, only present on themed days */
+.headerDecoration {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 24px;
+    overflow: hidden;
+    pointer-events: none;
+}
+.headerDecoration.above {
+    top: 0;
+}
+.headerDecoration.below {
+    bottom: 0;
+}
+.headerDecoration svg {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+}
+.titleTopper {
+    position: absolute;
+    left: -0.24em;
+    top: -0.45em;
+    width: 1.09em;
+    height: 0.9em;
+    pointer-events: none;
+}
+#garland {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 36px;
+    pointer-events: none;
+}
+#garland[hidden] {
+    display: none;
 }
 
 button {
